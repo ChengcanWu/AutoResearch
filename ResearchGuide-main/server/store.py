@@ -2763,7 +2763,7 @@ def agent_run_owner(run_id: str) -> str | None:
 
 
 def agent_runs_summary(limit: int = 200) -> dict[str, Any]:
-    """给管理员看：每次上线一行 + 按 operator/persona/模型 汇总 + 卡住最多的屏幕。"""
+    """给管理员看：每次上线一行（带这位学生的带读结果）+ 按 operator/persona/模型 汇总 + 卡住最多的屏幕 + 最近 200 条卡住原因。"""
     with _conn() as c:
         runs = [dict(r) for r in c.execute("SELECT * FROM agent_runs ORDER BY started_at DESC LIMIT ?", (limit,))]
         stuck = [dict(r) for r in c.execute(
@@ -2771,9 +2771,31 @@ def agent_runs_summary(limit: int = 200) -> dict[str, Any]:
         by = [dict(r) for r in c.execute(
             "SELECT operator, agent_model, persona, COUNT(*) runs, SUM(steps) steps, SUM(stuck) stuck, "
             "SUM(CASE WHEN ended_at IS NOT NULL THEN 1 ELSE 0 END) ended FROM agent_runs GROUP BY operator, agent_model, persona")]
+        reasons = [dict(r) for r in c.execute(
+            "SELECT e.at, e.screen, e.detail, r.persona, r.agent_model, r.operator FROM agent_events e "
+            "JOIN agent_runs r ON r.id = e.run_id WHERE e.kind='stuck' ORDER BY e.id DESC LIMIT 200")]
+        tutor: dict[str, dict[str, Any]] = {}
+        for row in c.execute("SELECT user_id, status, state FROM tutor_sessions "
+                             "WHERE user_id IN (SELECT user_id FROM agent_runs)"):
+            try:
+                state = json.loads(row["state"] or "{}")
+            except json.JSONDecodeError:
+                state = {}
+            slots = [x for x in (state.get("slots") or []) if isinstance(x, dict)] if isinstance(state, dict) else []
+            t = tutor.setdefault(row["user_id"], {"papers": 0, "finished": 0, "asked": 0, "pass": 0, "pending": 0,
+                                                  "skipped": 0, "sources": []})
+            t["papers"] += 1
+            t["finished"] += 1 if row["status"] == "done" else 0
+            t["asked"] += len(slots)
+            for key in ("pass", "pending", "skipped"):
+                t[key] += sum(1 for x in slots if x.get("status") == key)
+            src = str(state.get("paper_source") or "") if isinstance(state, dict) else ""
+            if src and src not in t["sources"]:
+                t["sources"].append(src)
     for r in runs:
         r["done"] = json.loads(r.get("done") or "[]")
-    return {"runs": runs, "by": by, "stuck_screens": stuck, "accounts": agent_account_count()}
+        r["tutor"] = tutor.get(r["user_id"]) or {}
+    return {"runs": runs, "by": by, "stuck_screens": stuck, "stuck_reasons": reasons, "accounts": agent_account_count()}
 
 
 def agent_counts() -> dict[str, int]:

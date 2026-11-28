@@ -6,6 +6,14 @@
 
 ---
 
+## [2026-11-28] [FEAT] 虚拟用户批量测试：人工学生走真实注册登录，20 张人设，命令行外壳入口，一批学生的汇总表
+
+- 变更内容：`start_as_student` 不再让服务器替它开号，改成和真人同一条路：`POST /api/auth/register`（用户名密码 + 同意隐私说明）→ `POST /api/auth/logout` → `POST /api/auth/signin`，之后用登录拿到的会话；注册或登录坏了报「注册没成功 / 登录没成功」，人设 id 写错在开号之前就拒绝（不留空号）。`POST /api/agent/register` 新增 `uid` + `session`：核对会话确实属于这个号才记 operator / 人设 / 模型（对不上 403，已标过 409），不带 `uid` 的老用法不变；`GET /api/agent/personas` 多返回 `operator`。人设卡 5 → 20（前 5 张 id 不变，新增医学、心理、经济、物理、化学、生物、社会学、数院，以及只用手机、英文吃力、爱抄近路、不信 AI、第二次来、换方向等）。对话屏幕的按钮照页面改成一上来就有「开始今天的一件事」（进今日）和「先挑一篇论文读」（进研读），原来的「进入启研」要先聊一轮才出现、页面上并没有这个按钮；引导没了解够时和页面一样先出「现在就进入启研吗？」（继续对话 / 直接进入）。工具层另外三处跟上页面：选方向同时把当前方向写进画像的 trail（只调 `/api/directions/choose` 研读目录是空的）；带读每题带上它问的那一节原文开头 3000 字（原来只有论文开头，引用原句的题没法答）；「跳过这题」答错过一次才出现；交卷后的屏幕改成「接下来是阅读卡，还要补哪几栏」，不再把 review JSON 当判分打出来。新增 `tools/synthetic/student_cli.py`（一条命令走一步，给 Claude Code / Codex 子 agent 这类会敲命令的外壳用，背后还是 `/mcp/student`）和 `tools/synthetic/cohort_report.py`（每位一行的表 + 四项目标走通率 + 带读合计 + 按屏幕分组的卡住原因）。`/api/admin/agent-runs` 每行多 `tutor`（开了几篇、交卷几篇、出题 / 通过 / 待判 / 跳过、原文还是摘要），另加 `stuck_reasons`（最近 200 条卡住原因）。`run_student.py` 默认模型改 `deepseek-flash` 并对 DeepSeek 关思考（原默认 `deepseek-v4.1` 不在 `/models` 里）。
+- 影响文档：docs/CHANGELOG.md、docs/agents/STUDENT_AGENT.md（新增「一次跑 20 位以上」一节：三种让 AI 用产品的办法各测什么、怎么跑、怎么看）
+- 影响模块：server/mcp_student.py、server/personas.py、server/main.py、server/store.py、tools/synthetic/student_cli.py、tools/synthetic/cohort_report.py、tools/synthetic/run_student.py、server/tests/test_mcp_student.py
+- 决策来源：组长（让 AI 自动注册、登录、读论文做练习，最后 20+ 虚拟用户注册测试）；陈浩文（学生用带外壳的 agent 而不是裸模型 API）
+- 登记人：陈浩文
+
 ## [2026-10-24] [UX] 登录页同意行跟标签走；访客入口改短；过线改合格
 
 - 变更内容：合入 PR #35 前端提示。登录同意行不再钉在页头，跟着当前标签插到「登录 / 注册 / 微信 / 访客」按钮正上方（勾完就能点）；访客入口改成「访客模式」，点开后同意行进访客框。隐私勾选旁写「已阅读」+ 仍保留「同意按这个方式保存」短说明。界面不再写「过线」（阅读卡上一版、矩阵门槛改「合格」）；今日侧栏「每日文献速递」、分拣标题「分拣最近的新论文」；对话副标题改成「聊一聊你的大概情况」。第四轮两个去向按钮（「开始今天的一件事」「先挑一篇论文读」）和短版本戳留下。界面 w108。
