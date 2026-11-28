@@ -20,6 +20,7 @@ import io
 import json
 import os
 import re
+import secrets
 import sys
 import time
 import urllib.error
@@ -32,6 +33,7 @@ PROTOCOL = "2025-06-18"
 SERVER = {"name": "researchguide-student", "version": "0.1.0"}
 NAV = ["今日", "研读", "项目", "我的", "对话"]
 SESSION_TTL = 6 * 3600
+PAPER_HEAD, PASSAGE_MAX = 1500, 3000  # 论文页显示开头多少字；带读每题带上那一节原文的前多少字
 
 
 # ---------------- operator 令牌 ----------------
@@ -142,6 +144,8 @@ class Student:
     def __init__(self) -> None:
         self.uid = ""
         self.token = ""
+        self.username = ""
+        self.auth_ms = {"register": 0, "signin": 0}
         self.run_id = ""
         self.persona: dict = {}
         self.plan: list[dict] = []
@@ -161,6 +165,7 @@ class Student:
         self.paper: dict = {}
         self.kit = ""
         self.tutor: dict = {}
+        self.shown_station = ""
         self.direction = ""
         self.projects: list[dict] = []
         self.project: dict = {}
@@ -184,10 +189,48 @@ class Tools:
     def start_as_student(self, persona: str = "", agent_model: str = "") -> dict:
         if self.s.uid and not self.s.ended:
             return self._out("你已经在线了，先 end_day 再换人。")
-        r = self.api.call("POST", "/api/agent/register", {"persona": persona or "", "agent_model": agent_model or ""},
-                          token=self.api.operator_token)
+        op_token = self.api.operator_token
+        listing = self.api.call("GET", "/api/agent/personas", token=op_token) or {}
+        cards = listing.get("personas") or []
+        card = next((c for c in cards if c.get("id") == persona), None) if persona else (cards[0] if cards else None)
+        if not card:
+            raise ApiError(400, f"没有这个人设：{persona}；可选 {[c.get('id') for c in cards]}")
+        # 和真人走同一条路：用户名密码注册（同意隐私说明）→ 退出 → 重新登录。注册、登录坏了，人工学生也进不来。
+        op = re.sub(r"[^a-z0-9]", "", str(listing.get("operator") or self.api.operator).lower())[:8] or "agent"
+        password = secrets.token_urlsafe(12)
+        acc, username, t0 = None, "", time.time()
+        for _ in range(5):
+            username = f"bot_{op}_{secrets.token_hex(3)}"
+            try:
+                acc = self.api.call("POST", "/api/auth/register",
+                                    {"username": username, "password": password, "nickname": card.get("name") or "", "consent": True})
+                break
+            except ApiError as exc:
+                if exc.status != 409:
+                    raise ApiError(exc.status, f"注册没成功：{exc.detail}")
+        if not acc:
+            raise ApiError(409, "注册没成功：用户名一直撞名")
+        t1 = time.time()
+        try:
+            r = self.api.call("POST", "/api/agent/register",
+                              {"persona": card["id"], "agent_model": agent_model or "", "uid": acc["uid"], "session": acc["token"]},
+                              token=op_token)
+        except ApiError as exc:
+            # 号开出来了却没记成人工学生（比如这一小时开得太多）：自己删掉，不留一个会被算成真人的 bot_ 号
+            try:
+                self.api.call("DELETE", "/api/me", token=acc["token"])
+            except ApiError:
+                pass
+            raise ApiError(exc.status, f"没能记成人工学生：{exc.detail}")
+        self.api.call("POST", "/api/auth/logout", token=acc["token"])
+        t2 = time.time()
+        try:
+            back = self.api.call("POST", "/api/auth/signin", {"username": username, "password": password})
+        except ApiError as exc:
+            raise ApiError(exc.status, f"登录没成功：{exc.detail}")
         s = Student()
-        s.uid, s.token, s.run_id = r["uid"], r["token"], r["run_id"]
+        s.uid, s.token, s.run_id, s.username = back["uid"], back["token"], r["run_id"], username
+        s.auth_ms = {"register": int((t1 - t0) * 1000), "signin": int((time.time() - t2) * 1000)}
         s.persona, s.plan = r.get("persona") or {}, r.get("plan") or []
         self.s = s
         try:
@@ -196,9 +239,9 @@ class Tools:
         except ApiError:
             s.llm_enabled = False
         self._dialogue_screen(initial=True)
-        self._event("step", "start_as_student")
+        self._event("step", f"start_as_student:register {s.auth_ms['register']}ms signin {s.auth_ms['signin']}ms")
         card = s.persona
-        intro = (f"你现在是「{card.get('name', '')}」。\n{card.get('card', '')}\n"
+        intro = (f"你现在是「{card.get('name', '')}」。你刚用用户名 {username} 注册了账号、同意了隐私说明，并重新登录。\n{card.get('card', '')}\n"
                  f"你会的：{card.get('knowledge', '')}\n你的风格：{card.get('style', '')}\n"
                  f"今天想做到：{card.get('goal', '')}\n"
                  f"耐心：{card.get('patience', 5)}（每遇到一个看不懂的页面减一，到 0 就 end_day）\n"
@@ -208,6 +251,8 @@ class Tools:
     def look(self) -> dict:
         self._need_student()
         self._event("step", "look")
+        if self.s.screen == "tutor":
+            self._tutor_screen(full=True)  # 再看一眼：把这一节原文重新给出来
         return self._out()
 
     def reply(self, text: str) -> dict:
@@ -365,9 +410,10 @@ class Tools:
     def _dialogue_buttons(self, options: list[str]) -> None:
         s = self.s
         btns: list[tuple[str, Callable[[], str]]] = [(o, (lambda opt=o: self._say_in_dialogue(opt, as_note=True))) for o in options[:6]]
-        if not s.entered and s.turns >= 1:
-            ready = bool(s.guide.get("ready")) or s.onboard_done
-            btns.append(("进入启研" if ready else "先进入启研（引导还没完，也可以先进）", self._enter))
+        if not s.entered:
+            # 和页面一致：对话页顶上从一开始就有这两个按钮，不用先聊（web/js/chat.js dialogueHead）
+            btns.append(("开始今天的一件事", self._enter))
+            btns.append(("先挑一篇论文读", self._enter_read))
         s.buttons = self._nav_buttons(btns)
 
     def _say_in_dialogue(self, text: str, as_note: bool = False) -> Any:
@@ -458,14 +504,51 @@ class Tools:
         else:
             lines.append("还没有方向，去「对话」里说说你感兴趣什么。")
 
-    def _enter(self) -> str:
+    def _do_enter(self) -> None:
         s = self.s
         self.api.call("POST", "/api/onboard/enter", {"uid": s.uid}, token=s.token)
         s.entered = True
         if "guide" not in s.done:
             s.skipped.add("guide")  # 提前进入：引导算跳过，不再当下一项目标；统计里 done 不含它
         self._mark_done("enter")
-        return self._today_screen()
+
+    def _enter(self) -> str:
+        return self._ask_enter(self._today_screen)
+
+    def _enter_read(self) -> str:
+        return self._ask_enter(self._read_screen)
+
+    def _ask_enter(self, then: Callable[[], str]) -> str:
+        """和页面一样（web/js/app.js enterApp / confirmEarlyEntry）：引导了解得还不多时先弹一句确认，
+        「继续对话」留在对话，「直接进入」才真的进；了解够了直接进。"""
+        s = self.s
+        try:
+            prof = self.api.call("GET", f"/api/onboard/readiness?uid={s.uid}", token=s.token)
+        except ApiError:
+            prof = None
+        if isinstance(prof, dict) and prof.get("ready"):
+            self._do_enter()
+            return then()
+
+        def go() -> str:
+            self._do_enter()
+            return then()
+
+        def more() -> str:
+            self._dialogue_screen()
+            return ""
+
+        lines = ["现在就进入启研吗？"]
+        if isinstance(prof, dict):
+            lines.append("我们对你的了解还不多。再聊一聊，系统会更懂你的学习基础和阅读需求；你也可以直接进入，之后慢慢补充。")
+            missing = [str(a.get("label")) for a in prof.get("areas") or [] if isinstance(a, dict) and not a.get("known") and a.get("label")]
+            if missing:
+                lines.append("还可以继续对话：" + "、".join(missing) + "。这些都不是必填项。")
+        else:
+            lines.append("暂时无法确认已了解的信息。你仍可以直接进入，或留在这里继续聊。")
+        s.screen, s.title, s.body, s.input_hint = "enter_confirm", "对话（弹窗）", "\n".join(lines), ""
+        s.buttons = [("继续对话", more), ("直接进入", go)]
+        return ""
 
     # 今日 / 研读 / 论文
     def _today_screen(self) -> str:
@@ -518,7 +601,14 @@ class Tools:
         d = self.api.call("GET", f"/api/papers/dir?uid={s.uid}", token=s.token, timeout=120)
         items = [i for i in (d.get("items") or []) if isinstance(i, dict)][:8]
         s.papers = items
-        lines = [f"方向：{d.get('node_label') or d.get('node') or s.direction or '（未选）'}"]
+        label = str(d.get("node_label") or "")
+        if not label and d.get("node"):
+            try:
+                import interests
+                label = interests.direction_name(str(d["node"]))  # 页面上显示的是方向名，不是 110.67 这种编号
+            except Exception:
+                label = ""
+        lines = [f"方向：{label or d.get('node') or s.direction or '（未选）'}"]
         if d.get("note"):
             lines.append(str(d["note"]))
         btns: list[tuple[str, Callable[[], str]]] = []
@@ -549,11 +639,15 @@ class Tools:
             if isinstance(p, dict):
                 text = str(p.get("text") or p.get("abstract") or p.get("summary") or "")
                 s.paper["title"] = p.get("title") or s.paper.get("title")
+                s.paper["text"] = str(p.get("text") or "")
         except ApiError as exc:
             text = f"（正文没取到：{exc.detail}）"
+        text = text or str(it.get("summary") or it.get("abstract") or "")
         title = s.paper.get("title_zh") or s.paper.get("title") or aid
-        s.screen, s.title = "paper", "论文"
-        s.body = f"{title}\n{(it.get('abstract') or '')[:400]}\n{text[:1200]}".strip()
+        s.screen, s.title, s.shown_station = "paper", "论文", ""
+        more = (f"\n（全文 {len(text)} 字，这里只显示开头；开始带读后，每道题会带上它问的那一节原文）"
+                if len(text) > PAPER_HEAD else "")
+        s.body = f"{title}\n{text[:PAPER_HEAD]}{more}".strip()
         s.input_hint = ""
         s.buttons = self._nav_buttons([("开始带读", self._start_tutor),
                                        ("留下这篇", lambda: self._triage("keep")), ("不留这篇", lambda: self._triage("skip")),
@@ -597,7 +691,22 @@ class Tools:
             return qs[cur] if 0 <= cur < len(qs) else None
         return next((q for q in qs if (q.get("status") or "pending") == "pending"), None)
 
-    def _tutor_screen(self) -> str:
+    def _station_text(self, q: dict) -> tuple[str, str, int]:
+        """这道题问的那一节原文。页面上论文全文就在题目旁边，点「看原文这一节」滚到那一节（web/js/app.js tutorPanel）；
+        这里给那一节开头 PASSAGE_MAX 字，返回 (节名, 原文, 这一节没显示的字数)。"""
+        s = self.s
+        text = str(s.paper.get("text") or "")
+        sts = [x for x in ((s.tutor or {}).get("stations") or []) if isinstance(x, dict)]
+        st = next((x for x in sts if x.get("key") == q.get("station")), None)
+        if not text or not st:
+            return "", "", 0
+        start = max(0, int(st.get("start") or 0))
+        later = sorted(int(x.get("start") or 0) for x in sts if int(x.get("start") or 0) > start)
+        end = later[0] if later else len(text)
+        shown = text[start:min(end, start + PASSAGE_MAX)].strip()
+        return str(st.get("label") or st.get("key") or ""), shown, max(0, end - start - PASSAGE_MAX)
+
+    def _tutor_screen(self, full: bool = False) -> str:
         s = self.s
         q = self._current_q()
         t = s.tutor or {}
@@ -607,6 +716,14 @@ class Tools:
         if t.get("note") or t.get("notice"):
             lines.append(str(t.get("note") or t.get("notice")))
         if q:
+            label, passage, rest = self._station_text(q)
+            if passage and (full or s.shown_station != str(q.get("station") or "")):
+                lines.append(f"—— 原文「{label}」这一节" + (f"（开头 {PASSAGE_MAX} 字，后面还有 {rest} 字没显示）" if rest else "") + " ——")
+                lines.append(passage)
+                lines.append("—— 原文到这里 ——")
+                s.shown_station = str(q.get("station") or "")
+            elif passage:
+                lines.append(f"（这题问的还是原文「{label}」这一节，上面给过；想再看一遍就 look）")
             lines.append(f"问题（{q.get('qid')}）：{q.get('question') or ''}")
             if q.get("hint"):
                 lines.append(f"提示：{q['hint']}")
@@ -616,7 +733,9 @@ class Tools:
             lines.append("没有待答的问题了，可以交卷。")
         s.screen, s.title, s.body = "tutor", "带读", "\n".join(lines)
         s.input_hint = "把你的回答写出来（可以说不知道）"
-        s.buttons = self._nav_buttons([("跳过这题", lambda: self._answer_tutor("", True)), ("交卷", self._finish_tutor),
+        # 和页面一样：答错过一次（或这题本来就可跳）才有「跳过」
+        can_skip = bool(q) and (bool(q.get("skippable")) or int(q.get("attempts") or 0) >= 1)
+        s.buttons = self._nav_buttons(([("跳过这题", lambda: self._answer_tutor("", True))] if can_skip else []) + [("交卷", self._finish_tutor),
                                        ("返回论文", lambda: self._open_paper(s.papers.index(next((p for p in s.papers if str(p.get('arxiv_id') or p.get('id') or p.get('paper_id')) == s.paper.get('id')), s.papers[0])) + 1) if s.papers else "")])
         return ""
 
@@ -643,16 +762,19 @@ class Tools:
         sess = r.get("session") if isinstance(r.get("session"), dict) else {}
         slots = [q for q in (sess.get("slots") or []) if isinstance(q, dict)]
         passed = sum(1 for q in slots if (q.get("status") or "") in ("pass", "passed", "ok"))
-        lines = ["交卷了。"]
+        lines = ["带读交卷了。"]
         if slots:
             lines.append(f"通过 {passed} / {len(slots)} 题。")
-        review = r.get("review")
-        if review:
-            lines.append(f"评语：{json.dumps(review, ensure_ascii=False) if not isinstance(review, str) else review}"[:700])
-        if r.get("missing"):
-            lines.append(f"还缺：{json.dumps(r['missing'], ensure_ascii=False)[:300]}")
-        if r.get("prefill"):
-            lines.append(f"网站替你整理的读后记录：{json.dumps(r['prefill'], ensure_ascii=False)[:500]}")
+        if sess.get("notice"):
+            lines.append(str(sess["notice"]))
+        # 页面上交卷后不是「判没过」，而是把答对的内容填进这篇的阅读卡表单，剩下的栏（矩阵、假设、我会改什么……）在表单里补。
+        # 2026-11-28 的 24 位学生里有 4 位把原来直接打印的 review / missing 当成「带读没通过」而卡住：这里照页面的意思说。
+        prefill = r.get("prefill") if isinstance(r.get("prefill"), dict) else {}
+        missing = [str(m) for m in (r.get("missing") or []) if m]
+        lines.append(f"接下来是这篇的「阅读卡」：你答对的 {len(prefill)} 栏已经替你填好。")
+        if missing:
+            lines.append("阅读卡里还要你自己补的栏：" + "、".join(missing)[:300] + "。这些带读里没有问，不算带读没过。")
+        lines.append("（人工学生现在还不能填阅读卡，带读这一项到这里算做完。）")
         s.screen, s.title = "tutor_done", "带读结束"
         s.body = "\n".join(lines)
         s.input_hint = ""
@@ -674,7 +796,32 @@ class Tools:
             pass
         self.api.call("POST", "/api/directions/choose", {"uid": s.uid, "code": code}, token=s.token)
         s.direction = code
+        # 页面选方向（web/js/app.js chooseDirection）还会把「当前方向」写进这份画像的 trail；
+        # 研读目录、今日推荐认的是 trail.dir，只调上面那个接口，研读会一直说「这个方向还没有目录」。
+        node = ""
+        try:
+            import planner
+            node = str(planner.LEGACY_DIR.get(code) or "")
+        except Exception:
+            node = ""
+        if node:
+            pid = self._portrait_id()
+            prev = self.api.call("GET", f"/api/projects/{pid}/trail", token=s.token)
+            prev = prev if isinstance(prev, dict) else {}
+            dirs = [str(d) for d in prev.get("dirs") or [] if d]
+            if node not in dirs:
+                dirs.append(node)
+            self.api.call("PUT", f"/api/projects/{pid}/trail",
+                          {"data": {**prev, "code": code, "dir": node, "done": [], "tasks": {}, "dirs": dirs, "sel": [node]}}, token=s.token)
         return self._today_screen() or f"选了方向：{code}"
+
+    def _portrait_id(self) -> str:
+        s = self.s
+        try:
+            ps = (self.api.call("GET", f"/api/portraits?uid={s.uid}", token=s.token) or {}).get("portraits") or []
+        except ApiError:
+            return "default"
+        return next((str(p["id"]) for p in ps if isinstance(p, dict) and p.get("active") and p.get("id")), "default")
 
     # 项目（边学边练）
     def _projects_screen(self) -> str:
@@ -823,9 +970,17 @@ def _norm(x: str) -> str:
 
 # ---------------- 工具表 ----------------
 
+def _persona_ids() -> str:
+    try:
+        import personas
+        return " / ".join(p["id"] for p in personas.PERSONAS)
+    except Exception:                                                   # noqa: BLE001  stdio 单文件拷走时没有 personas.py
+        return "见 GET /api/agent/personas"
+
+
 TOOLS: list[dict] = [
     {"name": "start_as_student",
-     "description": "以一个学生人设上线（注册一个新账号）。返回人设卡、今天的目标和第一个屏幕。persona 可选：diligent_y1 / bored_y3 / non_cs / knows_direction / careless。",
+     "description": "以一个学生人设上线：用户名密码注册一个新账号、退出、再登录。返回人设卡、今天的目标和第一个屏幕。persona 是人设 id（" + _persona_ids() + "）；不填用第一张。",
      "inputSchema": {"type": "object", "properties": {"persona": {"type": "string"}, "agent_model": {"type": "string", "description": "你是什么模型，例如 deepseek-v4.1、gpt-5-codex"}}}},
     {"name": "look", "description": "再看一眼当前屏幕（文字、可按的按钮、输入框、你的目标）。", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "reply", "description": "在当前屏幕的输入框里说一句话（对话、带读作答、项目问答都用它）。",

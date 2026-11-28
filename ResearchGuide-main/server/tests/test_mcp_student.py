@@ -12,13 +12,17 @@ import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "synthetic"))
 
 import auth  # noqa: E402
 import budget  # noqa: E402
 import llm  # noqa: E402
 import main  # noqa: E402
+import cohort_report  # noqa: E402
 import mcp_student  # noqa: E402
+import personas  # noqa: E402
 import store  # noqa: E402
+import student_cli  # noqa: E402
 
 pytestmark = pytest.mark.real_auth
 TOK = "test-operator-token-123"
@@ -85,6 +89,7 @@ def test_operator_token_required_and_personas_listed(client):
     ids = [p["id"] for p in r.json()["personas"]]
     assert "diligent_y1" in ids and "bored_y3" in ids
     assert [p["id"] for p in r.json()["plan"]] == ["guide", "enter", "tutor", "project"]
+    assert r.json()["operator"] == "qa"
     assert client.post("/api/agent/register", json={}).status_code == 401
     bad = client.post("/api/agent/register", json={"persona": "nobody"}, headers={"Authorization": f"Bearer {TOK}"})
     assert bad.status_code == 400
@@ -118,14 +123,26 @@ def test_first_day_journey_through_the_tools(client):
     first = t.start_as_student("diligent_y1", "test-model")
     assert first["ok"] and "你现在是" in first["text"] and t.s.screen == "dialogue"
     assert "你的目标" in first["text"]
+    # 上线走的是真人那条路：用户名密码注册 → 退出 → 重新登录；屏幕上说了用户名，库里是同一个号
+    user = store.get_user(t.s.uid)
+    assert user["username"] == t.s.username and t.s.username.startswith("bot_qa_")
+    assert f"用户名 {t.s.username} 注册" in first["text"]
+    assert auth.account(t.s.uid)["guest"] is False and auth.account(t.s.uid)["consent_ok"] is True
+    assert store.session_user(t.s.token, auth.SESSION_TTL) == t.s.uid
+    with store._conn() as c:
+        assert c.execute("SELECT COUNT(*) FROM sessions WHERE user_id=?", (t.s.uid,)).fetchone()[0] == 1  # 注册时那个会话已退出
+    # 没聊之前就有和页面一样的两个入口
+    assert {"开始今天的一件事", "先挑一篇论文读"} <= {lab for lab, _ in t.s.buttons}
     # 回答几轮规则版引导：每轮都有回复和屏幕
     for msg in ("我是信管大一，刚学完程序设计", "对 AI 感兴趣", "想做研究", "本科", "暂时没有"):
         out = t.reply(msg)
         assert out["ok"] and "【屏幕：对话】" in out["text"]
     assert t.s.turns == 5
     labels = [lab for lab, _ in t.s.buttons]
-    assert any("进入启研" in lab for lab in labels), labels
-    out = t.press(next(lab for lab in labels if "进入启研" in lab))
+    assert "开始今天的一件事" in labels and "先挑一篇论文读" in labels, labels
+    out = t.press("开始今天的一件事")
+    if out["screen"] == "enter_confirm":  # 规则版引导五轮后可能还没了解够：和页面一样先问一句
+        out = t.press("直接进入")
     assert t.s.entered and "enter" in t.s.done
     assert out["screen"] == "today"
     # 导航到研读，打开目录里有的话就第一篇；没有目录时屏幕说清楚
@@ -148,6 +165,9 @@ def test_first_day_journey_through_the_tools(client):
     summary = store.agent_runs_summary()
     assert summary["accounts"] == 1 and summary["runs"][0]["done"] == end["run"]["done"]
     assert summary["stuck_screens"] and summary["stuck_screens"][0]["screen"] == "me"
+    why = summary["stuck_reasons"][0]
+    assert why["screen"] == "me" and why["detail"] == "不知道研读在哪里" and why["persona"] == "diligent_y1" and why["operator"] == "qa"
+    assert summary["runs"][0]["tutor"] == {}  # 这位没开带读
     # 结束后再用：要求先上线（MCP 层把它变成 isError 的回复）
     with pytest.raises(mcp_student.ApiError):
         t.look()
@@ -223,6 +243,11 @@ def test_direction_choices_goal_text_and_lenient_arguments(client):
     out = mcp_student.call_tool(t, "choose_direction", {"direction": "选方向：ai"})
     assert out.get("isError") is not True, out
     assert t.s.direction == "ai"
+    # 和页面一样把当前方向写进 trail：研读目录认的是它
+    import interests
+    import planner
+    assert interests.direction_node(t.s.uid) == planner.LEGACY_DIR["ai"]
+    assert client.get(f"/api/papers/dir?uid={t.s.uid}", headers={"Authorization": f"Bearer {t.s.token}"}).json()["node"] == planner.LEGACY_DIR["ai"]
     out = t.press("研读")
     assert out["screen"] == "read" and "还没有方向" not in out["text"]
     # 引导没完成时，对话屏幕说清还想了解什么
@@ -231,3 +256,251 @@ def test_direction_choices_goal_text_and_lenient_arguments(client):
     assert "【屏幕：对话】" in out["text"]
     if not t.s.guide.get("ready"):
         assert "引导还想了解" in out["text"]
+
+
+def test_read_button_enters_and_lands_on_read(client):
+    """页面上「先挑一篇论文读」= 进入 + 直接到研读；人工学生按它也一样，引导记成跳过。"""
+    t = _tools(client)
+    t.start_as_student("bored_y3")
+    out = t.press("先挑一篇论文读")
+    # 什么都没聊：页面会弹「现在就进入启研吗？」，默认停在「继续对话」；人工学生看到同样的两个按钮，还没算进入
+    assert out["screen"] == "enter_confirm" and not t.s.entered and "enter" not in t.s.done
+    assert "现在就进入启研吗？" in out["text"] and "还可以继续对话：" in out["text"]
+    assert [lab for lab, _ in t.s.buttons] == ["继续对话", "直接进入"]
+    out = t.press("继续对话")
+    assert out["screen"] == "dialogue" and not t.s.entered
+    assert {"开始今天的一件事", "先挑一篇论文读"} <= {lab for lab, _ in t.s.buttons}
+    t.press("先挑一篇论文读")
+    out = t.press("直接进入")
+    assert out["screen"] == "read" and t.s.entered and "enter" in t.s.done and "guide" in t.s.skipped
+    assert "开始今天的一件事" not in [lab for lab, _ in t.s.buttons]
+
+
+def test_unknown_persona_creates_no_account(client):
+    t = _tools(client)
+    with pytest.raises(mcp_student.ApiError) as exc:
+        t.start_as_student("nobody")
+    assert exc.value.status == 400 and "diligent_y1" in exc.value.detail
+    with store._conn() as c:
+        assert c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+    assert store.agent_account_count() == 0
+
+
+def test_register_adopts_only_the_callers_own_fresh_account(client):
+    """/api/agent/register 带 uid：要同时带这个号自己的会话；别人的号、已经是人工学生的号都不收。"""
+    op = {"Authorization": f"Bearer {TOK}"}
+    a = client.post("/api/auth/register", json={"username": "bot_qa_a1", "password": "secret-ok-1", "nickname": "甲", "consent": True}).json()
+    b = client.post("/api/auth/register", json={"username": "real_b", "password": "secret-ok-2", "nickname": "乙", "consent": True}).json()
+    # 没带会话、带了别人的会话：403，谁都没被标成人工学生
+    for session in ("", b["token"], "not-a-session"):
+        r = client.post("/api/agent/register", json={"persona": "careless", "uid": a["uid"], "session": session}, headers=op)
+        assert r.status_code == 403, r.text
+    # 拿自己的会话去标别人的号：403
+    r = client.post("/api/agent/register", json={"persona": "careless", "uid": b["uid"], "session": a["token"]}, headers=op)
+    assert r.status_code == 403
+    assert store.agent_account(a["uid"]) is None and store.agent_account(b["uid"]) is None
+    ok = client.post("/api/agent/register", json={"persona": "careless", "agent_model": "m", "uid": a["uid"], "session": a["token"]}, headers=op)
+    assert ok.status_code == 200, ok.text
+    body = ok.json()
+    assert body["uid"] == a["uid"] and body["username"] == "bot_qa_a1" and body["run_id"] and body["operator"] == "qa"
+    assert "token" not in body  # 不另发会话：学生要自己登录
+    assert store.agent_account(a["uid"])["persona"] == "careless"
+    assert "*agent:qa" in budget._caps(a["uid"])
+    again = client.post("/api/agent/register", json={"persona": "careless", "uid": a["uid"], "session": a["token"]}, headers=op)
+    assert again.status_code == 409
+    assert store.agent_account(b["uid"]) is None and "*agent:qa" not in budget._caps(b["uid"])
+
+
+def test_start_reports_register_or_signin_failure(client, monkeypatch):
+    """注册或登录坏了，人工学生也进不来，报的是哪一步坏了。"""
+    t = _tools(client)
+    real = t.api.call
+
+    def no_signin(method, path, *a, **kw):
+        if path == "/api/auth/signin":
+            raise mcp_student.ApiError(401, "用户名或密码不对")
+        return real(method, path, *a, **kw)
+
+    monkeypatch.setattr(t.api, "call", no_signin)
+    with pytest.raises(mcp_student.ApiError) as exc:
+        t.start_as_student("careless")
+    assert exc.value.status == 401 and exc.value.detail.startswith("登录没成功：")
+    assert not t.s.uid  # 没登录上就不算在线
+
+    def no_register(method, path, *a, **kw):
+        if path == "/api/auth/register":
+            raise mcp_student.ApiError(429, "太频繁了")
+        return real(method, path, *a, **kw)
+
+    monkeypatch.setattr(t.api, "call", no_register)
+    with pytest.raises(mcp_student.ApiError) as exc:
+        t.start_as_student("careless")
+    assert exc.value.status == 429 and exc.value.detail.startswith("注册没成功：")
+
+    # 号开出来了、但没能记成人工学生：把这个号删掉，不留一个会被算成真人的 bot_ 号
+    def no_mark(method, path, *a, **kw):
+        if path == "/api/agent/register":
+            raise mcp_student.ApiError(429, "开的人工学生太多了，过一会儿再试")
+        return real(method, path, *a, **kw)
+
+    with store._conn() as c:
+        before = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    monkeypatch.setattr(t.api, "call", no_mark)
+    with pytest.raises(mcp_student.ApiError) as exc:
+        t.start_as_student("careless")
+    assert exc.value.status == 429 and exc.value.detail.startswith("没能记成人工学生：")
+    with store._conn() as c:
+        assert c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == before
+    assert not t.s.uid
+
+
+def test_twenty_personas_are_distinct_and_complete():
+    ids = [p["id"] for p in personas.PERSONAS]
+    assert len(ids) == len(set(ids)) >= 20
+    assert ids[:5] == ["diligent_y1", "bored_y3", "non_cs", "knows_direction", "careless"]  # 老统计里的 id 不变
+    assert len({p["name"] for p in personas.PERSONAS}) == len(ids)
+    for p in personas.PERSONAS:
+        assert set(p) == {"id", "name", "card", "patience", "style", "knowledge", "goal"}, p["id"]
+        assert re.fullmatch(r"[a-z0-9_]{3,24}", p["id"]) and 1 <= p["patience"] <= 10
+        assert 1 <= len(p["name"]) <= 16  # 当昵称注册用
+        assert all(isinstance(p[k], str) and p[k].strip() for k in ("card", "style", "knowledge", "goal"))
+        # 人设卡不写接口和工具名：那是屏幕上才看得到的
+        assert not re.search(r"/api/|start_as_student|press|answer_tutor|end_day", p["card"] + p["goal"])
+    assert all(i in mcp_student._persona_ids() for i in ids)
+
+
+def test_summary_carries_tutor_outcome_per_student(client):
+    t = _tools(client)
+    t.start_as_student("careless", "m1")
+    state = {"paper_source": "html", "slots": [{"status": "pass"}, {"status": "pass"}, {"status": "pending"},
+                                               {"status": "skipped"}, {"status": "open"}]}
+    with store._conn() as c:
+        c.execute("INSERT INTO tutor_sessions (user_id, kit_id, arxiv_id, status, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+                  (t.s.uid, "k1", "2307.03172", "done", json.dumps(state), "2026-11-28T00:00:00", "2026-11-28T00:00:00"))
+    run = store.agent_runs_summary()["runs"][0]
+    assert run["tutor"] == {"papers": 1, "finished": 1, "asked": 5, "pass": 2, "pending": 1, "skipped": 1, "sources": ["html"]}
+
+
+def test_student_cli_builds_calls_and_reports_usage():
+    assert student_cli.build_call(["reply", "我是", "大二的"]) == ("reply", {"text": "我是 大二的"})
+    assert student_cli.build_call(["start_as_student", "premed_y2", "claude-haiku"]) == (
+        "start_as_student", {"persona": "premed_y2", "agent_model": "claude-haiku"})
+    assert student_cli.build_call(["open_paper", "2"]) == ("open_paper", {"n": 2})
+    assert student_cli.build_call(["answer_tutor", "--skip"]) == ("answer_tutor", {"skip": True})
+    assert student_cli.build_call(["look"]) == ("look", {})
+    assert set(student_cli.ARGS) == {t["name"] for t in mcp_student.TOOLS}  # 工具表多了少了，命令行跟着改
+    for bad in ([], ["nope"], ["open_paper", "二"], ["look", "extra"]):
+        with pytest.raises(student_cli.Usage):
+            student_cli.build_call(bad)
+    assert student_cli.run(["look"], env={})[0] == 2  # 没令牌
+
+
+def test_student_cli_drives_the_remote_endpoint(client, monkeypatch):
+    """命令行 → /mcp/student → 工具层 → 真实接口：同一个会话名接着走，换个会话名是另一位学生。"""
+    import io as _io
+    monkeypatch.setenv("QIYAN_SELF_URL", "http://testserver")
+    monkeypatch.setattr(mcp_student, "Api", lambda base, tok, op: ClientApi(client))
+
+    def opener(req, timeout=0):
+        r = client.post("/mcp/student", content=req.data, headers=dict(req.header_items()))
+        return _io.BytesIO(r.content)
+
+    env = {"QIYAN_URL": "http://testserver", "QIYAN_AGENT_TOKEN": TOK, "QIYAN_STUDENT": "s01"}
+    code, text = student_cli.run(["start_as_student", "careless", "cli-model"], env=env, opener=opener)
+    assert code == 0 and "你现在是" in text and "【屏幕：对话】" in text, text
+    code, text = student_cli.run(["press", "先挑一篇论文读"], env=env, opener=opener)
+    assert code == 0 and "现在就进入启研吗？" in text
+    code, text = student_cli.run(["press", "直接进入"], env=env, opener=opener)
+    assert code == 0 and "【屏幕：研读】" in text
+    code, text = student_cli.run(["look"], env={**env, "QIYAN_STUDENT": "s02"}, opener=opener)
+    assert code == 1 and "start_as_student" in text
+    code, text = student_cli.run(["end_day", "看", "完了"], env=env, opener=opener)
+    assert code == 0
+    run = store.agent_runs_summary()["runs"][0]
+    assert run["agent_model"] == "cli-model" and run["ended_at"] and run["summary"] == "看 完了"
+    code, text = student_cli.run(["tools"], env=env, opener=opener)
+    assert code == 0 and "start_as_student" in text and "end_day" in text
+    assert student_cli.run(["look"], env={**env, "QIYAN_AGENT_TOKEN": "wrong-token-xx"}, opener=opener)[0] == 1
+
+
+def test_cohort_report_renders_table_rates_and_reasons():
+    runs = [
+        {"operator": "haiku", "persona": "premed_y2", "agent_model": "haiku", "started_at": "2026-11-28T06:00:00", "ended_at": "2026-11-28T06:12:00",
+         "done": ["guide", "enter", "tutor", "project"], "steps": 31, "stuck": 0, "summary": "读完了|一篇",
+         "tutor": {"papers": 1, "finished": 1, "asked": 6, "pass": 4, "pending": 1, "skipped": 1, "sources": ["html"]}},
+        {"operator": "haiku", "persona": "bored_y3", "agent_model": "haiku", "started_at": "2026-11-28T06:01:00", "ended_at": None,
+         "done": ["enter"], "steps": 7, "stuck": 2, "summary": "", "tutor": {}},
+        {"operator": "other", "persona": "careless", "agent_model": "x", "started_at": "2026-11-28T06:02:00", "ended_at": "2026-11-28T06:03:00",
+         "done": [], "steps": 1, "stuck": 0, "summary": "", "tutor": {}},
+        {"operator": "haiku", "persona": "careless", "agent_model": "haiku", "started_at": "2026-11-27T06:02:00", "ended_at": "2026-11-27T06:03:00",
+         "done": [], "steps": 1, "stuck": 0, "summary": "", "tutor": {}},
+    ]
+    summary = {"runs": runs, "stuck_reasons": [
+        {"at": "2026-11-28T06:05:00", "screen": "paper", "detail": "找不到开始带读", "persona": "bored_y3", "agent_model": "haiku", "operator": "haiku"},
+        {"at": "2026-11-28T06:06:00", "screen": "paper", "detail": "别的 operator 的", "persona": "careless", "agent_model": "x", "operator": "other"},
+    ]}
+    assert [r["persona"] for r in cohort_report.pick(summary, "haiku", "2026-11-28")] == ["premed_y2", "bored_y3"]
+    text = cohort_report.render(summary, "haiku", "2026-11-28")
+    assert "人工学生 2 位；已结束 1 位；共 38 步，卡住 2 次。" in text
+    assert "| 1 | premed_y2 | haiku | ✓ | ✓ | ✓ | ✓ | 31 | 0 | 4/6（1·1·html） | 12 | 读完了／一篇 |" in text
+    assert "| 2 | bored_y3 | haiku | · | ✓ | · | · | 7 | 2 | — | 未结束 |  |" in text
+    assert "走通率：guide 1/2；enter 2/2；tutor 1/2；project 1/2；四项全做完 1/2。" in text
+    assert "带读：开了 1 篇、交卷 1 篇；出题 6 道，通过 4、待判 1、跳过 1。" in text
+    assert "卡住的屏幕（次数）：paper 1" in text and "- [paper] bored_y3：找不到开始带读" in text
+    assert "别的 operator" not in text
+    assert cohort_report.render({"runs": []}) == "没有符合条件的上线记录。"
+
+
+def test_tutor_screen_shows_the_section_the_question_is_about(client):
+    """页面上论文全文就在题目旁边；人工学生看到的带读屏幕要带上这道题问的那一节原文，否则「引用原句」的题没法答。
+    跳过和页面一样：答错过一次（或这题可跳）才有。"""
+    t = _tools(client)
+    t.start_as_student("careless")
+    text = "ABSTRACT " + "a" * 91 + "METHOD-START " + "m" * 4000 + "EXP-START tail"
+    t.s.paper = {"id": "2307.03172", "title": "T", "text": text}
+    q1 = {"qid": "q1", "station": "method", "question": "方法里哪句话说了做法？", "attempts": 0}
+    q2 = {"qid": "q2", "station": "method", "question": "再问一句", "attempts": 1}
+    t.s.tutor = {"cur": 0, "total": 2, "slots": [q1, q2],
+                 "stations": [{"key": "abstract", "label": "摘要", "start": 0}, {"key": "method", "label": "方法", "start": 100},
+                              {"key": "exp", "label": "实验", "start": 4113}]}
+    t._tutor_screen()
+    body = t.s.body
+    assert "—— 原文「方法」这一节（开头 3000 字，后面还有 1013 字没显示） ——" in body
+    assert "METHOD-START" in body and "ABSTRACT" not in body and "EXP-START" not in body
+    assert body.index("METHOD-START") < body.index("问题（q1）")
+    assert "跳过这题" not in [lab for lab, _ in t.s.buttons] and "交卷" in [lab for lab, _ in t.s.buttons]
+    # 同一节的下一题：不再重复整段原文，说一声怎么再看；这题答错过一次，可以跳
+    t.s.tutor["cur"] = 1
+    t._tutor_screen()
+    assert "METHOD-START" not in t.s.body and "上面给过" in t.s.body
+    assert "跳过这题" in [lab for lab, _ in t.s.buttons]
+    out = t.look()
+    assert "METHOD-START" in out["text"] and "问题（q2）" in out["text"]
+    # 没有正文或对不上节：照常出题，不编原文
+    t.s.paper["text"] = ""
+    t._tutor_screen(full=True)
+    assert "原文「" not in t.s.body and "问题（q2）" in t.s.body
+
+
+def test_finish_tutor_reads_as_handoff_to_the_reading_card_not_a_failed_verdict(client, monkeypatch):
+    """交卷返回里的 review / missing 是阅读卡还缺的栏，不是带读的判分；屏幕不能把它打成一串 JSON 让学生以为没通过。"""
+    t = _tools(client)
+    t.start_as_student("careless")
+    t.s.paper = {"id": "2307.03172", "title": "T"}
+    t.s.kit = "k1"
+    real = t.api.call
+
+    def fake(method, path, *a, **kw):
+        if path.endswith("/finish"):
+            return {"prefill": {"claim": "x", "claim_quote": "y"}, "missing": ["证据原文引文", "矩阵维度至少 5 个"],
+                    "review": {"pass": False, "checks": [{"key": "dims", "pass": False}]},
+                    "session": {"notice": "只拿到摘要，仅做摘要练习", "slots": [{"status": "pass"}, {"status": "pass"}, {"status": "skipped"}]}}
+        return real(method, path, *a, **kw)
+
+    monkeypatch.setattr(t.api, "call", fake)
+    out = t.finish_tutor()
+    text = out["text"]
+    assert out["screen"] == "tutor_done" and "tutor" in t.s.done
+    assert "通过 2 / 3 题。" in text and "只拿到摘要" in text
+    assert "你答对的 2 栏已经替你填好" in text and "还要你自己补的栏：证据原文引文、矩阵维度至少 5 个。" in text
+    assert "不算带读没过" in text and "checks" not in text and "{" not in text
